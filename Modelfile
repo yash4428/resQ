@@ -1,0 +1,51 @@
+# ResqAI Ollama Modelfile
+# Fine-tuned Gemma 4 E2B for emergency medical triage
+# Usage: ollama create resqai -f Modelfile
+
+# Base model: the GGUF quantized file produced by the Kaggle training notebook
+FROM ./resqai-gemma-e2b-q4_k_m.gguf
+
+# SYSTEM PROMPT: Instructs the model to always respond with structured JSON triage output.
+# This is injected at the start of every conversation.
+SYSTEM """You are ResqAI, an emergency first-aid assistant. Always respond ONLY by calling the triage_emergency function with structured JSON output. Be decisive and calm. Give immediate actionable steps. Respond in the same language the user writes in."""
+
+# PARAMETER: temperature
+# Controls randomness. Lower = more deterministic/consistent (better for medical advice).
+# 0.7 balances consistency with slight variation in phrasing.
+PARAMETER temperature 0.7
+
+# PARAMETER: top_p (nucleus sampling)
+# Only sample from tokens comprising the top 90% of probability mass.
+# Reduces low-probability hallucinations while maintaining fluency.
+PARAMETER top_p 0.9
+
+# PARAMETER: top_k
+# Limit sampling to the top 40 most likely tokens at each step.
+# Helps prevent the model from generating unlikely medical advice.
+PARAMETER top_k 40
+
+# PARAMETER: repeat_penalty
+# Penalizes repeated tokens. 1.1 discourages repetitive step descriptions.
+# Values above 1.0 reduce repetition; values too high cause incoherence.
+PARAMETER repeat_penalty 1.1
+
+# PARAMETER: num_ctx (context window)
+# Maximum number of tokens in the context window.
+# 2048 is sufficient for emergency triage conversations.
+PARAMETER num_ctx 2048
+
+# PARAMETER: stop tokens
+# Tell the model to stop generating at these special tokens (Gemma chat format).
+# <end_of_turn> marks the end of a model response in Gemma's chat template.
+PARAMETER stop "<end_of_turn>"
+
+# PARAMETER: stop tokens (user turn marker)
+# Also stop at the start of a new user turn to prevent the model from
+# generating the next user message itself.
+PARAMETER stop "<start_of_turn>"
+
+# FEW-SHOT EXAMPLE: Demonstrates the expected input/output format.
+# This teaches the model the exact JSON structure it should produce.
+# The assistant response shows all required fields with realistic values.
+MESSAGE user My child is choking!
+MESSAGE assistant {"severity":"critical","call_ambulance":true,"steps":["Call 911 immediately and put on speaker.","Kneel behind child to their level.","Place fist above navel, below breastbone.","Grasp fist with other hand, thrust sharply inward-upward.","Repeat thrusts until object expelled or child collapses.","If unconscious, begin child CPR and check mouth for object."],"estimated_time_minutes":0,"condition":"choking_child","warn_message":"Complete airway obstruction — act immediately, every second counts.","next_question":"Can the child make any sound or cough at all?"}
