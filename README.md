@@ -1,258 +1,20 @@
-# ResqAI — Hybrid Medical Emergency Triage AI
+# ResqAI — Emergency First-Aid AI Assistant
 
-> Fine-tuned `google/gemma-4-e2b-it` on a hybrid medical dataset for real-time emergency first-aid triage. Outputs structured JSON. Runs locally via Ollama.
-
----
-
-## Architecture Overview
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                        DATA PIPELINE                            │
-│                                                                 │
-│  resqai_dataset.json        phrases_no_exclude_*.jsonl          │
-│  (200 synthetic triage)     (MedQA MCQ — 10k+ entries)          │
-│         │                            │                          │
-│         ▼                            ▼                          │
-│  [Synthetic Loader]        [preprocess_medqa.py]                │
-│  50% of final dataset       MCQ → conversational triage         │
-│                             35% of final dataset                │
-│         │                            │                          │
-│         └──────────┬─────────────────┘                          │
-│                    ▼                                            │
-│           [combine_datasets.py]                                 │
-│           + 15% augmented examples                              │
-│           (typo / panic / multilingual)                         │
-│                    │                                            │
-│                    ▼                                            │
-│           hybrid_train.jsonl  +  hybrid_eval.jsonl              │
-│           dataset_statistics.json                               │
-└─────────────────────────────────────────────────────────────────┘
-                     │
-                     ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                     TRAINING PIPELINE                           │
-│                                                                 │
-│  google/gemma-4-e2b-it  (base, 4-bit quantized via bitsandbytes)│
-│         │                                                       │
-│         ▼                                                       │
-│  [Unsloth FastLanguageModel]                                    │
-│  QLoRA: r=16, alpha=16, target all attention + MLP projections  │
-│         │                                                       │
-│         ▼                                                       │
-│  [SFTTrainer + train_on_responses_only]                         │
-│  Loss computed only on assistant turns                          │
-│  3 epochs, lr=2e-4, cosine schedule, adamw_8bit                 │
-│         │                                                       │
-│         ▼                                                       │
-│  LoRA adapter  →  Merged model  →  GGUF Q4_K_M                  │
-└─────────────────────────────────────────────────────────────────┘
-                     │
-                     ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                    DEPLOYMENT                                   │
-│                                                                 │
-│  resqai-gemma-e2b-q4_k_m.gguf                                   │
-│         │                                                       │
-│         ▼                                                       │
-│  [Ollama]  ←  Modelfile (system prompt + stop tokens + examples)│
-│         │                                                       │
-│         ▼                                                       │
-│  ollama run resqai  →  JSON triage output                       │
-│                                                                 │
-│  PWA  →  POST /api/generate  →  parse JSON  →  display steps   │
-└─────────────────────────────────────────────────────────────────┘
-```
+> A fine-tuned `google/gemma-4-e2b-it` model for real-time emergency triage.  
+> Takes a panicked text message. Returns structured JSON first-aid instructions.  
+> Runs locally via Ollama. Trained on Kaggle T4 (free tier).
 
 ---
 
-## Why Hybrid Datasets?
+## What It Does
 
-### The Problem with Synthetic-Only Training
-
-The original `resqai_dataset.json` contains 200 high-quality synthetic emergency triage examples. While these cover the right output format and emergency protocols, they have two limitations:
-
-1. **Narrow clinical vocabulary** — synthetic examples use simplified symptom descriptions. Real patients describe symptoms in complex, ambiguous ways ("my chest feels heavy and my jaw hurts" rather than "chest pain").
-2. **Limited medical reasoning depth** — the model learns to pattern-match emergency keywords to responses, but doesn't develop the underlying clinical reasoning needed to handle edge cases.
-
-### How MedQA Reasoning Improves Performance
-
-The MedQA dataset (`phrases_no_exclude_*.jsonl`) contains thousands of clinical vignettes written by medical professionals for USMLE exam preparation. These entries:
-
-- Use realistic, detailed patient presentations with vital signs, lab values, and clinical context
-- Cover a wide range of conditions including rare presentations of common emergencies
-- Train the model to extract relevant clinical signals from verbose descriptions
-- Improve the model's ability to correctly classify severity when symptoms are ambiguous
-
-By converting these MCQ entries into conversational triage format (stripping all exam-style phrasing), the model learns to reason from complex clinical descriptions — not just keyword matching.
-
-### Augmentation Strategy
-
-The 15% augmented examples serve three purposes:
-- **Typo/noisy text**: Real emergency texts are full of typos. The model must be robust to "HLEP my dad colapsed".
-- **Panic-style (all-caps)**: Panicked users often type in all-caps. The model must respond calmly regardless.
-- **Multilingual**: Emergency situations happen in any language. Hindi, Urdu, and Spanish examples teach the model to detect and match the user's language.
-
----
-
-## Project Structure
+A user types something like:
 
 ```
-/resQ
-├── datasets/
-│   ├── hybrid_train.jsonl          # Final training set
-│   ├── hybrid_eval.jsonl           # Evaluation set
-│   ├── medqa_train_converted.jsonl # Preprocessed MedQA train
-│   ├── medqa_test_converted.jsonl  # Preprocessed MedQA test
-│   └── dataset_statistics.json     # Label/token distribution
-│
-├── notebooks/
-│   └── hybrid_resqai_training.ipynb  # Main Kaggle training notebook
-│
-├── scripts/
-│   ├── preprocess_medqa.py    # MedQA → ResqAI format converter
-│   ├── combine_datasets.py    # Hybrid dataset builder + augmentation
-│   ├── inference_test.py      # 8-test evaluation suite
-│   └── export_gguf.py         # GGUF export + HuggingFace push
-│
-├── exported_model/            # Local model output directory
-├── Modelfile                  # Ollama model configuration
-├── TESTING.md                 # 10-prompt test guide with rubrics
-├── train_config.yaml          # All hyperparameters in one place
-├── requirements.txt           # Python dependencies
-└── README.md                  # This file
+HELP!! Man at our restaurant is CHOKING cant breathe turning blue
 ```
 
----
-
-## Dataset Composition
-
-| Source | Entries | % | Purpose |
-|--------|---------|---|---------|
-| Synthetic triage (`resqai_dataset.json`) | ~200 | 50% | Emergency protocol adherence, JSON format |
-| Converted MedQA (`phrases_no_exclude_*.jsonl`) | ~700+ | 35% | Clinical reasoning, complex presentations |
-| Augmented examples | ~150+ | 15% | Robustness to typos, panic text, multilingual |
-
-**Severity distribution (target):**
-
-| Severity | % |
-|----------|---|
-| critical | ~35% |
-| high | ~30% |
-| moderate | ~25% |
-| low | ~10% |
-
----
-
-## Setup & Installation
-
-### Local Development
-
-```bash
-git clone https://github.com/yash4428/resQ.git
-cd resQ
-pip install -r requirements.txt
-```
-
-### Preprocess MedQA Data
-
-```bash
-python scripts/preprocess_medqa.py \
-  --train phrases_no_exclude_train.jsonl \
-  --test  phrases_no_exclude_test.jsonl \
-  --output_dir datasets/
-```
-
-### Build Hybrid Dataset
-
-```bash
-python scripts/combine_datasets.py \
-  --resqai      resqai_dataset.json \
-  --medqa_train datasets/medqa_train_converted.jsonl \
-  --medqa_test  datasets/medqa_test_converted.jsonl \
-  --output_dir  datasets/
-```
-
-### Run Inference Tests (after training)
-
-```bash
-python scripts/inference_test.py \
-  --model_path ./exported_model/lora_adapter \
-  --output_json test_results.json
-```
-
-### Export GGUF
-
-```bash
-python scripts/export_gguf.py \
-  --adapter_path ./exported_model/lora_adapter \
-  --output_dir   ./exported_model \
-  --hf_repo      YOUR_USERNAME/resqai-gemma-e2b \
-  --hf_token     YOUR_HF_TOKEN
-```
-
----
-
-## Kaggle Training Instructions
-
-1. **Upload datasets to Kaggle**
-   - Go to [kaggle.com/datasets](https://www.kaggle.com/datasets) → New Dataset
-   - Upload all files: `resqai_dataset.json`, `phrases_no_exclude_train.jsonl`, `phrases_no_exclude_test.jsonl`
-   - Name the dataset: `resqai-dataset`
-
-2. **Add HuggingFace token to Kaggle secrets**
-   - Notebook → Add-ons → Secrets → Add `HF_TOKEN`
-
-3. **Create a new Kaggle notebook**
-   - Upload `notebooks/hybrid_resqai_training.ipynb`
-   - Enable GPU: Settings → Accelerator → GPU T4 x1
-   - Enable internet: Settings → Internet → On
-   - Add dataset: Add Data → `resqai-dataset`
-
-4. **Run all cells**
-   - Expected runtime: ~60–90 minutes on T4
-   - Expected final train loss: ~0.8–1.2
-
-5. **Download outputs from `/kaggle/working/`**
-   - `resqai-gguf/resqai-gemma-e2b-q4_k_m.gguf`
-   - `resqai-lora-adapter/`
-   - `dataset_statistics.json`
-   - `inference_test_results.json`
-
----
-
-## Ollama Deployment
-
-### Step 1 — Place the GGUF file
-
-```bash
-# Copy GGUF to same directory as Modelfile
-cp /path/to/resqai-gemma-e2b-q4_k_m.gguf ./resqai-gemma-e2b-q4_k_m.gguf
-```
-
-### Step 2 — Create the model
-
-```bash
-ollama create resqai -f Modelfile
-```
-
-### Step 3 — Run
-
-```bash
-# Interactive
-ollama run resqai
-
-# Single prompt
-ollama run resqai "My dad collapsed and isn't breathing"
-
-# API
-curl http://localhost:11434/api/generate \
-  -d '{"model":"resqai","prompt":"My dad collapsed","stream":false}'
-```
-
-### Expected Output Format
-
-Every response is a JSON object:
+The model responds with only:
 
 ```json
 {
@@ -260,84 +22,254 @@ Every response is a JSON object:
   "call_ambulance": true,
   "steps": [
     "Call 911 immediately.",
-    "Begin CPR: 30 hard chest compressions, 2 inches deep.",
-    "Give 2 rescue breaths after every 30 compressions.",
-    "Use AED as soon as available — follow voice prompts.",
-    "Continue CPR until EMS arrives."
+    "Stand behind victim, arms around waist.",
+    "Place fist above navel, grasp with other hand.",
+    "Give sharp inward-upward abdominal thrusts.",
+    "Repeat until object expelled or victim collapses.",
+    "Begin CPR if victim becomes unconscious."
   ],
   "estimated_time_minutes": 0,
-  "condition": "cardiac_arrest",
-  "warn_message": "Brain damage begins in 4 minutes without CPR.",
-  "next_question": ""
+  "condition": "choking_adult",
+  "warn_message": "Complete airway obstruction causes unconsciousness in minutes.",
+  "next_question": "Can the person make any sound or cough at all?"
 }
+```
+
+No prose. No markdown. Pure structured JSON — ready for a PWA to parse and display.
+
+---
+
+## Architecture
+
+```
+RAW DATA
+├── resqai_dataset.json              200 synthetic triage examples
+├── phrases_no_exclude_train.jsonl   MedQA clinical vignettes (train)
+└── phrases_no_exclude_test.jsonl    MedQA clinical vignettes (test)
+         │
+         ▼
+PREPROCESSING
+├── scripts/preprocess_medqa.py      MCQ → conversational triage format
+└── scripts/combine_datasets.py      Merge + augment → hybrid_train.jsonl
+         │
+         ▼
+TRAINING  (Kaggle T4, 16GB VRAM)
+└── notebooks/hybrid_resqai_training.ipynb
+    ├── Unsloth FastLanguageModel (4-bit QLoRA)
+    ├── LoRA: r=16, all attention + MLP projections
+    ├── SFTTrainer + train_on_responses_only
+    └── 3 epochs, lr=2e-4, cosine schedule
+         │
+         ▼
+EXPORT
+├── LoRA adapter   → HuggingFace Hub
+├── Merged model   → HuggingFace Hub
+└── GGUF Q4_K_M    → HuggingFace Hub + local
+         │
+         ▼
+DEPLOYMENT
+└── Modelfile → ollama create resqai → ollama run resqai
 ```
 
 ---
 
-## PWA Integration
+## Project Structure
 
-Parse the JSON response in your frontend:
-
-```javascript
-const response = await fetch('http://localhost:11434/api/generate', {
-  method: 'POST',
-  body: JSON.stringify({ model: 'resqai', prompt: userMessage, stream: false })
-});
-const data = await response.json();
-const triage = JSON.parse(data.response);
-
-// triage.severity, triage.steps, triage.call_ambulance, etc.
-if (triage.call_ambulance) {
-  showEmergencyBanner();
-}
-displaySteps(triage.steps);
+```
+resQ/
+│
+├── resqai_dataset.json                 Training data — synthetic triage
+├── phrases_no_exclude_train.jsonl      Training data — MedQA clinical vignettes
+├── phrases_no_exclude_test.jsonl       Training data — MedQA clinical vignettes (test)
+│
+├── notebooks/
+│   └── hybrid_resqai_training.ipynb    Main Kaggle training notebook (34 cells)
+│
+├── scripts/
+│   ├── preprocess_medqa.py             Step 1: Convert MedQA → ResqAI format
+│   ├── combine_datasets.py             Step 2: Build hybrid dataset
+│   ├── inference_test.py               Step 3: Evaluate trained model (8 tests)
+│   └── export_gguf.py                  Step 4: Export GGUF + push to HuggingFace
+│
+├── datasets/                           Output dir for processed datasets
+├── exported_model/                     Output dir for local model files
+│
+├── Modelfile                           Ollama model configuration
+├── TESTING.md                          10 test prompts + pass/fail rubrics
+├── train_config.yaml                   All hyperparameters in one file
+├── requirements.txt                    Python dependencies
+└── README.md                           This file
 ```
 
 ---
 
-## Safety Limitations
+## Every File Explained
 
-This model is a **hackathon prototype** and must not be used as a substitute for professional medical advice.
+### Data Files
 
-| Limitation | Detail |
-|-----------|--------|
-| Not FDA/CE approved | Not a certified medical device |
-| No drug dosages | Model deliberately avoids specific dosages |
-| Training data size | ~1000 examples — limited edge case coverage |
-| Hallucination risk | May produce incorrect steps for rare conditions |
-| Language coverage | Tested on English, Hindi, Urdu, Spanish only |
-| No vital sign analysis | Cannot interpret lab values or ECGs |
+**`resqai_dataset.json`**  
+200 hand-crafted synthetic training examples covering 20 emergency conditions (choking, cardiac arrest, stroke, burns, bleeding, seizure, overdose, snakebite, etc.) × 10 variations each. Each entry is a user message + structured JSON triage response. Covers varied ages, settings, severity levels, and includes 18 multilingual entries (Hindi, Urdu, Spanish). Follows WHO/AHA/Red Cross 2020+ guidelines throughout.
 
-**Always call emergency services (911/112) for life-threatening situations.**
+**`phrases_no_exclude_train.jsonl`**  
+Raw MedQA dataset — USMLE-style multiple-choice clinical vignettes (train split). Each entry has a clinical question, answer options, correct answer, and `metamap_phrases` (extracted medical concepts). Used as input to `preprocess_medqa.py`. Not used directly for training.
+
+**`phrases_no_exclude_test.jsonl`**  
+Same as above, test split. Also fed through `preprocess_medqa.py` to extract additional training examples.
 
 ---
 
-## Future Improvements
+### Notebooks
 
-- [ ] Expand dataset to 5,000+ examples across 50+ conditions
-- [ ] Add real patient case reports (de-identified) for training
-- [ ] Fine-tune on multilingual emergency datasets (50+ languages)
-- [ ] Add confidence scoring to triage output
-- [ ] Implement retrieval-augmented generation (RAG) with medical guidelines
-- [ ] Add image input support (wound photos, rashes)
-- [ ] Integrate with wearable sensor data (heart rate, SpO2)
-- [ ] Build automated evaluation pipeline with medical expert review
-- [ ] Add RLHF from paramedic/physician feedback
-- [ ] Deploy as quantized model on mobile (GGUF + llama.cpp Android/iOS)
+**`notebooks/hybrid_resqai_training.ipynb`**  
+The complete, copy-paste-ready Kaggle training notebook. 34 cells across 13 sections:
 
----
-
-## Medical Guidelines Reference
-
-All first-aid steps follow:
-- **AHA 2020** — CPR and Emergency Cardiovascular Care Guidelines
-- **WHO 2016** — Snakebite envenomation management
-- **Red Cross 2021** — First Aid/CPR/AED guidelines
-- **SAMHSA** — Opioid overdose prevention (naloxone)
-- **AAAAI** — Anaphylaxis emergency action plan
+| Section | What it does |
+|---------|-------------|
+| 1 — Install | `pip install unsloth[kaggle-new] xformers trl peft accelerate bitsandbytes datasets` |
+| 2 — Imports | All imports + HuggingFace login via Kaggle secrets (`HF_TOKEN`) |
+| 3 — Preprocess MedQA | Converts raw MCQ entries into conversational triage format inline |
+| 4 — Build Hybrid Dataset | Merges synthetic + MedQA + augmented; deduplicates; computes statistics |
+| 5 — Load Model | `FastLanguageModel.from_pretrained("google/gemma-4-e2b-it", load_in_4bit=True)` |
+| 6 — Apply LoRA | `r=16, lora_alpha=16, target all 7 projection modules, gradient_checkpointing="unsloth"` |
+| 7 — Format Dataset | `tokenizer.apply_chat_template()` with system prompt injected into every example |
+| 8 — Configure Trainer | `SFTTrainer` + `train_on_responses_only` (loss only on assistant turns) |
+| 9 — Train | `trainer.train()` — prints loss, runtime, peak VRAM |
+| 10 — Save Model | Saves LoRA adapter + merged 16-bit model to `/kaggle/working/` |
+| 11 — Export GGUF | `model.save_pretrained_gguf(..., quantization_method="q4_k_m")` |
+| 12 — Push to Hub | Pushes GGUF + LoRA adapter + tokenizer to HuggingFace |
+| 13 — Inference Tests | Runs 5 test prompts (cardiac, stroke, burn, choking, Hindi snakebite) with JSON validation |
 
 ---
 
-## License
+### Scripts
 
-This project is for educational and hackathon purposes only. Medical content is based on publicly available guidelines. Not for clinical use.
+**`scripts/preprocess_medqa.py`**  
+Standalone script that converts `phrases_no_exclude_*.jsonl` into ResqAI conversational format.
+
+- Scans each entry for 40+ emergency keywords to classify condition + severity
+- Strips all MCQ/exam phrasing ("which of the following", "most likely", etc.)
+- Extracts age, gender, and symptom phrases from `metamap_phrases`
+- Builds a realistic patient/bystander message using panic-style templates
+- Generates a medically appropriate JSON triage response using the step library
+- Validates every output entry before writing
+- Run: `python scripts/preprocess_medqa.py --train phrases_no_exclude_train.jsonl --output_dir datasets/`
+
+**`scripts/combine_datasets.py`**  
+Merges all data sources into the final hybrid training set.
+
+- Loads synthetic triage data (50%), converted MedQA (35%), generates augmented examples (15%)
+- Augmentation strategies: typo injection, all-caps panic style, multilingual user messages (Hindi/Urdu/Spanish)
+- Deduplicates by user message hash
+- Validates every entry (required fields, severity, step count, no medication dosages)
+- Splits into `hybrid_train.jsonl` (90%) and `hybrid_eval.jsonl` (10%)
+- Writes `dataset_statistics.json` with severity/condition/source/token-length distributions
+- Run: `python scripts/combine_datasets.py --output_dir datasets/`
+
+**`scripts/inference_test.py`**  
+Evaluation suite for the trained model. 8 test cases covering:
+- TC-01: Cardiac arrest with AED (critical, English)
+- TC-02: Stroke — FAST protocol (critical, English)
+- TC-03: Child second-degree burn (moderate, English)
+- TC-04: Adult choking — panicked all-caps input (critical, English)
+- TC-05: Snakebite in Hindi (high, multilingual)
+- TC-06: Opioid overdose with Narcan available (critical, English)
+- TC-07: Diabetic hypoglycemia — conscious patient (moderate, English)
+- TC-08: Cardiac arrest in Spanish (critical, multilingual)
+
+Each test checks: valid JSON, correct severity, correct `call_ambulance`, required keywords in steps, forbidden keywords absent, step count in range. Includes a safety validator that rejects medication dosages and returns a safe fallback response.
+- Run: `python scripts/inference_test.py --model_path ./exported_model/lora_adapter`
+
+**`scripts/export_gguf.py`**  
+Loads the fine-tuned LoRA adapter, exports as GGUF Q4_K_M, and optionally pushes to HuggingFace Hub.
+- Run: `python scripts/export_gguf.py --adapter_path ./exported_model/lora_adapter --hf_repo USERNAME/resqai-gemma-e2b`
+
+---
+
+### Config & Deployment Files
+
+**`Modelfile`**  
+Ollama model configuration. Specifies:
+- `FROM ./resqai-gemma-e2b-q4_k_m.gguf` — the quantized model file
+- `SYSTEM` prompt — instructs model to always output JSON, respond in user's language
+- `PARAMETER temperature 0.7` — slightly below default for consistent medical advice
+- `PARAMETER top_p 0.9` — nucleus sampling to reduce hallucinations
+- `PARAMETER top_k 40` — vocabulary limit per step
+- `PARAMETER repeat_penalty 1.1` — discourages repetitive steps
+- `PARAMETER num_ctx 2048` — context window
+- `PARAMETER stop` — Gemma's `<end_of_turn>` and `<start_of_turn>` stop tokens
+- 4 few-shot `MESSAGE` examples (choking, cardiac arrest, burn, stroke) to reinforce JSON format
+
+**`TESTING.md`**  
+Complete testing guide with 10 evaluation prompts, expected JSON outputs, field-level lookup tables, red flag lists, and 11-point pass/fail checklists. Covers: cardiac arrest, stroke, burn, choking, snakebite (Hindi), opioid overdose, diabetic hypoglycemia, cardiac arrest (Spanish), severe bleeding, nosebleed. Also includes a hallucination detection checklist and multilingual evaluation matrix.
+
+**`train_config.yaml`**  
+Single source of truth for all training hyperparameters. Covers model settings, LoRA config, dataset paths and composition ratios, training arguments, export settings, HuggingFace repo names, inference parameters, and safety patterns. Useful for reproducing or tweaking the training run without editing the notebook.
+
+**`requirements.txt`**  
+Pinned Python dependencies for the Kaggle T4 environment: `unsloth[kaggle-new]`, `xformers`, `trl`, `peft`, `accelerate`, `bitsandbytes`, `transformers`, `datasets`, `huggingface_hub`, `numpy`, `pandas`, `tqdm`, `pyyaml`.
+
+---
+
+## Why Hybrid Training?
+
+| Approach | Problem |
+|----------|---------|
+| Synthetic-only (200 examples) | Model learns JSON format but lacks clinical reasoning depth. Fails on complex or ambiguous symptom descriptions. |
+| MedQA-only (raw MCQ) | Model learns medical knowledge but in exam format — useless for real-world triage. |
+| **Hybrid (this project)** | Synthetic data teaches JSON format + emergency protocols. Converted MedQA teaches clinical reasoning from realistic patient presentations. Augmentation teaches robustness to panic text, typos, and multilingual input. |
+
+---
+
+## Quick Start
+
+### Train on Kaggle
+
+1. Upload `resqai_dataset.json`, `phrases_no_exclude_train.jsonl`, `phrases_no_exclude_test.jsonl` as a Kaggle dataset named `resqai-dataset`
+2. Add `HF_TOKEN` to Kaggle secrets
+3. Open `notebooks/hybrid_resqai_training.ipynb` on Kaggle with T4 GPU + internet enabled
+4. Run all cells (~60–90 min)
+5. Download `resqai-gemma-e2b-q4_k_m.gguf` from `/kaggle/working/resqai-gguf/`
+
+### Deploy with Ollama
+
+```bash
+# Place GGUF in same directory as Modelfile, then:
+ollama create resqai -f Modelfile
+ollama run resqai
+```
+
+### Test
+
+```bash
+python scripts/inference_test.py --model_path YOUR_HF_USERNAME/resqai-gemma-e2b-lora
+```
+
+---
+
+## Output JSON Schema
+
+```json
+{
+  "severity":               "critical | high | moderate | low",
+  "call_ambulance":         true | false,
+  "steps":                  ["Step 1 (imperative verb, <15 words)", "..."],
+  "estimated_time_minutes": 0,
+  "condition":              "condition_slug",
+  "warn_message":           "Short urgent warning, or empty string",
+  "next_question":          "One clarifying follow-up, or empty string"
+}
+```
+
+**Severity rules:**
+- `critical` → life-threatening right now → `call_ambulance: true`, `estimated_time_minutes: 0`
+- `high` → urgent within minutes → `call_ambulance: true`, `estimated_time_minutes: 0`
+- `moderate` → needs care within an hour → `call_ambulance: false` (usually)
+- `low` → can self-manage → `call_ambulance: false`
+
+---
+
+## Safety Notice
+
+This is a hackathon prototype. It is **not** a certified medical device and must not replace professional emergency services. Always call 911 / 112 for life-threatening situations.
+
+Medical steps follow AHA 2020, WHO 2016, and Red Cross 2021 guidelines. The model deliberately omits specific drug dosages to prevent dangerous self-medication.
